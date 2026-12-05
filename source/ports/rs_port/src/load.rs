@@ -1,14 +1,15 @@
+use crate::metacall_handle_t;
 use crate::{
     bindings::{
-        metacall_clear, metacall_execution_path, metacall_load_from_file, metacall_load_from_memory,
+        metacall_clear, metacall_execution_path, metacall_handle_function, metacall_load_from_file,
+        metacall_load_from_memory,
     },
     cstring_enum,
-    types::MetaCallLoaderError,
+    types::{MetaCallError, MetaCallLoaderError},
 };
 use std::{
-    ffi::CString,
+    ffi::{c_char, CString},
     fmt,
-    os::raw::c_void,
     path::{Path, PathBuf},
     ptr::null_mut,
 };
@@ -110,7 +111,7 @@ impl fmt::Display for Tag {
 /// this specific [[Handle]]
 /// [[Handle]] implements Send + Sync traits because we are sure 100% and guarantee developers that
 /// it is thread-safe. The Handle is a read-only pointer so there is no problem here.
-pub struct Handle(*mut c_void);
+pub struct Handle(*mut metacall_handle_t);
 
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
@@ -120,8 +121,27 @@ impl Handle {
         Self(null_mut())
     }
 
-    pub fn as_mut_raw_ptr(&self) -> *mut c_void {
+    pub fn as_mut_raw_ptr(&self) -> *mut metacall_handle_t {
         self.0
+    }
+
+    /// Returns `true` if this handle exports a callable function named `name`.
+    ///
+    /// A null handle (the state of [`Handle::new`] before a script is loaded
+    /// into it) never exports anything and returns `Ok(false)`.
+    pub fn has_function(&self, name: impl ToString) -> Result<bool, MetaCallError> {
+        if self.0.is_null() {
+            return Ok(false);
+        }
+
+        let c_name = cstring_enum!(name, MetaCallError)?;
+
+        // SAFETY: `self.0` is non-null and was populated by `metacall_load_*`,
+        // so the C API validates it as a handle; `c_name` is NUL-terminated.
+        // `metacall_handle_function` only reads the handle's symbol table.
+        let function = unsafe { metacall_handle_function(self.0, c_name.as_ptr()) };
+
+        Ok(!function.is_null())
     }
 }
 
@@ -166,9 +186,10 @@ pub fn from_file(
     handle: Option<&mut Handle>,
 ) -> Result<(), MetaCallLoaderError> {
     let c_tag = cstring_enum!(tag, MetaCallLoaderError)?;
-    let mut c_path: CString;
 
-    let mut new_paths: Vec<*const i8> = Vec::new();
+    // The strings must outlive the call to metacall_load_from_file, so keep them all alive
+    // instead of reusing a single CString, which would free the previous path in each iteration
+    let mut c_paths: Vec<CString> = Vec::new();
     for path in paths.into_iter() {
         let path_as_pathbuf = PathBuf::from(path.as_ref());
         let path_as_str = path_as_pathbuf.to_str().unwrap();
@@ -182,10 +203,10 @@ pub fn from_file(
             ));
         }
 
-        c_path = cstring_enum!(path_as_str, MetaCallLoaderError)?;
-
-        new_paths.push(c_path.as_ptr());
+        c_paths.push(cstring_enum!(path_as_str, MetaCallLoaderError)?);
     }
+
+    let mut new_paths: Vec<*const c_char> = c_paths.iter().map(|path| path.as_ptr()).collect();
 
     let handle_ref = match handle {
         Some(handle_ptr) => &mut handle_ptr.0,

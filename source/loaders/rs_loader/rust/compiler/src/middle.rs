@@ -1,6 +1,12 @@
-use super::rustc_middle::ty::{Binder, FloatTy, FnSig, GenericArgKind, IntTy, Ty, TyKind, UintTy};
-use super::rustc_span::symbol::Ident;
-use super::{Function, FunctionParameter, FunctionType, Mutability, Reference};
+use super::rustc_ast;
+use super::rustc_hir::def_id::DefId;
+use super::rustc_middle::ty::{
+    print::with_no_trimmed_paths, tls, AdtDef, AssocKind, Const, FloatTy, GenericArgKind,
+    GenericArgsRef, GenericParamDefKind, IntTy, PolyFnSig, Ty, TyCtxt, TyKind, UintTy,
+};
+use super::{
+    ConstValue, Function, FunctionParameter, FunctionType, Generic, Mutability, Reference,
+};
 
 pub fn handle_ty(ty: &Ty) -> FunctionParameter {
     let mut result = FunctionParameter {
@@ -9,21 +15,25 @@ pub fn handle_ty(ty: &Ty) -> FunctionParameter {
         reference: Reference::No,
         ty: FunctionType::Null,
         type_args: vec![],
+        // The paths are not trimmed, trimming them is only allowed when emitting diagnostics
+        rust_type: with_no_trimmed_paths!(ty.to_string()),
     };
     match &ty.kind() {
         TyKind::Int(i) => match i {
-            IntTy::I8 => result.ty = FunctionType::char,
+            IntTy::I8 => result.ty = FunctionType::i8,
             IntTy::I16 => result.ty = FunctionType::i16,
             IntTy::I32 => result.ty = FunctionType::i32,
             IntTy::I64 => result.ty = FunctionType::i64,
-            _ => result.ty = FunctionType::Null,
+            IntTy::I128 => result.ty = FunctionType::i128,
+            IntTy::Isize => result.ty = FunctionType::isize,
         },
         TyKind::Uint(u) => match u {
+            UintTy::U8 => result.ty = FunctionType::u8,
             UintTy::U16 => result.ty = FunctionType::u16,
             UintTy::U32 => result.ty = FunctionType::u32,
             UintTy::U64 => result.ty = FunctionType::u64,
+            UintTy::U128 => result.ty = FunctionType::u128,
             UintTy::Usize => result.ty = FunctionType::usize,
-            _ => result.ty = FunctionType::Null,
         },
         TyKind::Float(f) => match f {
             FloatTy::F32 => result.ty = FunctionType::f32,
@@ -32,14 +42,20 @@ pub fn handle_ty(ty: &Ty) -> FunctionParameter {
         },
         TyKind::Bool => result.ty = FunctionType::bool,
         TyKind::Char => result.ty = FunctionType::char,
-        TyKind::Str => result.ty = FunctionType::str,
-        TyKind::Ref(_, inner_ty, _) => {
+        // The registered type of str is std::string::String
+        TyKind::Str => result.ty = FunctionType::String,
+        TyKind::Ref(_, inner_ty, mutability) => {
             let mut inner = handle_ty(inner_ty);
             inner.reference = Reference::Yes;
+            inner.mutability = match mutability {
+                rustc_ast::Mutability::Mut => Mutability::Yes,
+                rustc_ast::Mutability::Not => Mutability::No,
+            };
             result = inner;
         }
-        TyKind::RawPtr(_inner_ty, _) => {
+        TyKind::RawPtr(inner_ty, _) => {
             result.ty = FunctionType::Ptr;
+            result.type_args.push(handle_ty(inner_ty));
         }
         TyKind::Param(param) => {
             result.ty = FunctionType::Generic(param.name.to_string());
@@ -71,7 +87,22 @@ pub fn handle_ty(ty: &Ty) -> FunctionParameter {
                         eprintln!("Rust Loader: Expect value, get nothing");
                     }
                 }
+                "std::option::Option" => {
+                    result.ty = FunctionType::Option;
+                    if let GenericArgKind::Type(ty) = gen[0].kind() {
+                        result.type_args.push(handle_ty(&ty));
+                    }
+                }
                 "std::string::String" => result.ty = FunctionType::String,
+                // The structs outside of the standard library are classes (i.e: Inner or the
+                // instantiation of a class template Inner<i64, i64>), their values are objects
+                _ if def.is_struct() => match class_name(*def, gen) {
+                    Some(name) => {
+                        result.ty = FunctionType::Class(name.clone());
+                        result.rust_type = name;
+                    }
+                    None => result.ty = FunctionType::Null,
+                },
                 _ => result.ty = FunctionType::Null,
             }
         }
@@ -80,51 +111,130 @@ pub fn handle_ty(ty: &Ty) -> FunctionParameter {
     result
 }
 
-pub fn handle_fn<'a>(
-    name: String,
-    sig: &Binder<'a, FnSig<'a>>,
-    names: &[Ident],
-    generics: Vec<String>,
-) -> Function {
+/// Name of the class of a struct (i.e: Inner or Inner<i64, i64>), it is relative to the crate of the
+/// struct, so it is the same in the crate of a template and in the crates of its instantiations
+/// (where the compiler prints it with the path of the dependency), it is None for the structs of
+/// the standard library and for the constants which are not values
+fn class_name<'tcx>(def: AdtDef<'tcx>, args: GenericArgsRef<'tcx>) -> Option<String> {
+    let name = tls::with(|tcx| match tcx.crate_name(def.did().krate).as_str() {
+        "std" | "core" | "alloc" => None,
+        _ => Some(tcx.item_name(def.did()).to_string()),
+    })?;
+
+    let mut types = Vec::new();
+
+    for arg in args.iter() {
+        match arg.kind() {
+            GenericArgKind::Type(ty) => types.push(type_name(ty)),
+            // The lifetimes are inferred where the class is used
+            GenericArgKind::Lifetime(_) => {}
+            GenericArgKind::Const(ct) => types.push(handle_const(ct)?.to_string()),
+        }
+    }
+
+    if types.is_empty() {
+        Some(name)
+    } else {
+        Some(format!("{}<{}>", name, types.join(", ")))
+    }
+}
+
+/// Type in Rust syntax, the classes are relative to their crate (see class_name)
+fn type_name(ty: Ty<'_>) -> String {
+    match ty.kind() {
+        TyKind::Adt(def, args) if def.is_struct() => {
+            class_name(*def, args).unwrap_or_else(|| with_no_trimmed_paths!(ty.to_string()))
+        }
+        _ => with_no_trimmed_paths!(ty.to_string()),
+    }
+}
+
+/// Constant argument of an instantiation (i.e: the 4 of Buffer<4>), it is None if it is not a
+/// value of a type supported by the constant parameters (integers, bool and char)
+pub fn handle_const(ct: Const<'_>) -> Option<ConstValue> {
+    let value = ct.try_to_value()?;
+    let scalar = value.try_to_leaf()?;
+
+    match value.ty.kind() {
+        TyKind::Bool => scalar.try_to_bool().ok().map(ConstValue::Bool),
+        TyKind::Char => Some(ConstValue::Char(scalar.to_u32())),
+        TyKind::Int(_) => Some(ConstValue::Int(scalar.to_int(scalar.size()))),
+        TyKind::Uint(_) => i128::try_from(scalar.to_uint(scalar.size()))
+            .ok()
+            .map(ConstValue::Int),
+        _ => None,
+    }
+}
+
+/// Function (or method) from its definition in the type checked crate
+pub fn handle_fn(tcx: TyCtxt<'_>, def_id: DefId) -> Function {
+    let mut function = handle_signature(tcx, def_id, tcx.fn_sig(def_id).instantiate_identity());
+
+    function.generics = handle_generics(tcx, def_id);
+
+    function
+}
+
+/// Parameters of a template (generic function or struct), the types and the constants with their
+/// type, the lifetimes are skipped as they are inferred by the compiler where the template is used
+pub fn handle_generics(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<Generic> {
+    tcx.generics_of(def_id)
+        .own_params
+        .iter()
+        .filter_map(|param| match param.kind {
+            GenericParamDefKind::Lifetime => None,
+            GenericParamDefKind::Type { .. } => Some(Generic::Type {
+                name: param.name.to_string(),
+            }),
+            GenericParamDefKind::Const { .. } => Some(Generic::Const {
+                name: param.name.to_string(),
+                ty: handle_ty(&tcx.type_of(param.def_id).instantiate_identity()),
+            }),
+        })
+        .collect()
+}
+
+/// Function from a signature of a definition, the signature can be the one of an instantiation
+/// of a template (with the generics substituted), so the function has no generics
+pub fn handle_signature<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, sig: PolyFnSig<'tcx>) -> Function {
+    let names = tcx.fn_arg_idents(def_id);
+    let has_self = tcx
+        .opt_associated_item(def_id)
+        .is_some_and(|item| matches!(item.kind, AssocKind::Fn { has_self: true, .. }));
+
     let mut function = Function {
-        name,
+        name: tcx.item_name(def_id).to_string(),
         ret: None,
         args: vec![],
-        generics,
+        generics: vec![],
     };
-    // parse input and output
-    let inputs = sig.inputs().skip_binder();
-    for (idx, ty) in inputs.iter().enumerate() {
-        let mut func_parameter = handle_ty(ty);
 
-        if idx == 0 {
-            let ty_str = format!("{:?}", ty);
-            if ty_str.contains("Self") || ty_str.contains("&Self") || ty_str.contains("Book") {
-                func_parameter.ty = FunctionType::This;
-            }
+    for (idx, ty) in sig.inputs().skip_binder().iter().enumerate() {
+        let mut param = handle_ty(ty);
+
+        // The receiver of a method (self, &self or &mut self)
+        if idx == 0 && has_self {
+            param.ty = FunctionType::This;
         }
 
-        func_parameter.name = names
+        param.name = names
             .get(idx)
-            .map(|n| n.to_string())
+            .copied()
+            .flatten()
+            .map(|name| name.to_string())
             .unwrap_or_else(|| format!("arg{}", idx));
 
-        function.args.push(func_parameter);
+        function.args.push(param);
     }
+
     let output = sig.output().skip_binder();
-    match output.kind() {
-        TyKind::Tuple(arg) => {
-            // default return
-            if arg.is_empty() {
-                function.ret = None;
-            } else {
-                function.ret = Some(handle_ty(&output));
-            }
-        }
-        _ => {
-            function.ret = Some(handle_ty(&output));
-        }
-    }
+
+    // The unit type is the default return
+    function.ret = match output.kind() {
+        TyKind::Tuple(types) if types.is_empty() => None,
+        _ => Some(handle_ty(&output)),
+    };
+
     function
 }
 

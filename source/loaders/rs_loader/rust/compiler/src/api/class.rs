@@ -1,4 +1,6 @@
-use super::object::{object_rs_singleton, Object};
+use super::object::{
+    object_args, object_new, register_object_class, return_value, unregister_object_class,
+};
 use super::*;
 use crate::wrapper::class;
 use crate::Class;
@@ -27,6 +29,13 @@ pub struct ClassInterface {
     destroy: extern "C" fn(OpaqueType, OpaqueType),
 }
 
+/// Implementation of a class, the class built by the wrapper of its crate and the loader where it
+/// is loaded
+struct ClassImpl {
+    loader_impl: OpaqueType,
+    class: *mut class::Class,
+}
+
 #[no_mangle]
 extern "C" fn class_rs_interface_create(_klass: OpaqueType, _class_impl: OpaqueType) -> c_int {
     0
@@ -41,23 +50,28 @@ extern "C" fn class_rs_interface_constructor(
     size: usize,
 ) -> OpaqueType {
     unsafe {
-        let class_impl_ptr = class_impl as *mut class::Class;
-        let class = Box::from_raw(class_impl_ptr);
-        let args = std::slice::from_raw_parts(class_args, size).to_vec();
-        let instance = class.init(args);
-        let obj_impl = Object {
-            instance,
-            class: class_impl_ptr,
-        };
-        std::mem::forget(class);
-        let obj_impl_ptr = Box::into_raw(Box::new(obj_impl)) as OpaqueType;
-        object_create(
-            name,
-            0,
-            obj_impl_ptr,
-            object_rs_singleton as OpaqueType,
-            klass,
-        )
+        let class_impl = &*(class_impl as *const ClassImpl);
+        let args = object_args(std::slice::from_raw_parts(class_args, size));
+        let instance = (*class_impl.class).init(args);
+
+        // The constructor returns an object, so the error cannot be returned as a throwable
+        match instance {
+            Ok(instance) => object_new(
+                class_impl.loader_impl,
+                name,
+                instance,
+                class_impl.class,
+                klass,
+            ),
+            Err(error) => {
+                eprintln!(
+                    "Rust Loader: Invalid constructor call, {}: {}",
+                    error.label(),
+                    error.message
+                );
+                std::ptr::null_mut()
+            }
+        }
     }
 }
 #[no_mangle]
@@ -90,20 +104,16 @@ extern "C" fn class_rs_interface_static_invoke(
     size: usize,
 ) -> OpaqueType {
     let ret = unsafe {
-        let class_impl_ptr = class_impl as *mut class::Class;
-        let class = Box::from_raw(class_impl_ptr);
-        let args = std::slice::from_raw_parts(args_p, size).to_vec();
+        let class = &*(*(class_impl as *const ClassImpl)).class;
+        let args = object_args(std::slice::from_raw_parts(args_p, size));
         let name = CStr::from_ptr(method_name(method))
             .to_str()
             .expect("Unable to get method name");
-        let ret = class.call(name, args);
-        std::mem::forget(class);
-        ret
+        class.call(name, args)
     };
-    if let Ok(ret) = ret {
-        ret
-    } else {
-        0 as OpaqueType
+    match ret {
+        Ok(ret) => unsafe { return_value(ret) },
+        Err(error) => error_throwable(&error),
     }
 }
 
@@ -120,12 +130,17 @@ extern "C" fn class_rs_interface_static_await(
 }
 
 #[no_mangle]
-extern "C" fn class_rs_interface_destroy(_klass: OpaqueType, class_impl: OpaqueType) {
-    if !rs_loader_destroyed() && !class_impl.is_null() {
-        unsafe {
-            let class = Box::from_raw(class_impl as *mut class::Class);
-            drop(class);
-        }
+extern "C" fn class_rs_interface_destroy(klass: OpaqueType, class_impl: OpaqueType) {
+    if class_impl.is_null() {
+        return;
+    }
+
+    let class_impl = unsafe { Box::from_raw(class_impl as *mut ClassImpl) };
+
+    if !rs_loader_destroyed(class_impl.loader_impl) {
+        let class = unsafe { Box::from_raw(class_impl.class) };
+        unregister_object_class(class.type_id, klass);
+        drop(class);
     }
 }
 
@@ -145,27 +160,47 @@ pub extern "C" fn class_rs_singleton() -> *const ClassInterface {
 }
 pub struct ClassCreate {
     pub name: String,
+    // Crate of the struct, it is the crate of the template for the instantiations (i.e: Point<i32>)
+    pub crate_name: String,
     pub singleton: OpaqueType,
     pub class_impl: OpaqueType,
     pub class_info: Class,
 }
-pub struct ClassRegistration {
-    pub ctx: OpaqueType,
-    pub loader_impl: OpaqueType,
-    pub class_create: ClassCreate,
-}
 
-pub fn register_class(class_registration: ClassRegistration) {
-    let sp = unsafe { context_scope(class_registration.ctx) };
-
+/// Creates a MetaCall class with its constructor, attributes and methods
+///
+/// # Safety
+/// `loader_impl` must be a valid loader implementation and the implementation and singleton
+/// of `create` must be valid MetaCall pointers.
+pub unsafe fn create_class(loader_impl: OpaqueType, create: ClassCreate) -> OpaqueType {
     let ClassCreate {
         name,
+        crate_name,
         class_impl,
         singleton,
         class_info,
-    } = class_registration.class_create;
+    } = create;
     let name = CString::new(name).expect("Failed to convert function name to C string");
-    let class = unsafe { class_create(name.as_ptr(), 0, class_impl, singleton) };
+    let class_impl = class_impl as *mut class::Class;
+    let wrapper = Box::into_raw(Box::new(ClassImpl {
+        loader_impl,
+        class: class_impl,
+    }));
+    let class = unsafe { class_create(name.as_ptr(), 0, wrapper as OpaqueType, singleton) };
+
+    // The values of the struct returned by the runtime are converted into objects of this class
+    if class.is_null() {
+        // The class interface is not called if the creation fails, so the implementation must be released here
+        drop(unsafe { Box::from_raw(wrapper) });
+    } else {
+        register_object_class(
+            loader_impl,
+            unsafe { (*class_impl).type_id },
+            class,
+            class_impl,
+            crate_name,
+        );
+    }
 
     // Register ctor
     if let Some(constructor) = class_info.constructor {
@@ -173,17 +208,8 @@ pub fn register_class(class_registration: ClassRegistration) {
         for (idx, arg) in constructor.args.iter().enumerate() {
             let name = CString::new(arg.name.clone())
                 .expect("Failed to convert function parameter name to C string");
-            let t = CString::new(arg.ty.to_string())
-                .expect("Failed to convert function parameter type to C string");
 
-            unsafe {
-                constructor_set(
-                    ctor,
-                    idx,
-                    name.as_ptr(),
-                    loader_impl_type(class_registration.loader_impl, t.as_ptr()),
-                )
-            };
+            unsafe { constructor_set(ctor, idx, name.as_ptr(), resolve_type(loader_impl, arg)) };
         }
         unsafe { class_register_constructor(class, ctor) };
     } else {
@@ -195,13 +221,11 @@ pub fn register_class(class_registration: ClassRegistration) {
     for attr in class_info.attributes.iter() {
         let name =
             CString::new(attr.name.clone()).expect("Failed to convert function name to C string");
-        let ty = CString::new(attr.ty.ty.to_string())
-            .expect("Failed to convert function name to C string");
         let attribute = unsafe {
             attribute_create(
                 class,
                 name.as_ptr(),
-                loader_impl_type(class_registration.loader_impl, ty.as_ptr()),
+                resolve_type(loader_impl, &attr.ty),
                 std::ptr::null_mut(),
                 0,
                 std::ptr::null_mut(),
@@ -232,40 +256,16 @@ pub fn register_class(class_registration: ClassRegistration) {
         };
 
         let s = unsafe { method_signature(m) };
-        if let Some(ret) = &method.ret {
-            let ret = CString::new(ret.ty.to_string())
-                .expect("Failed to convert return type to C string");
 
-            unsafe {
-                signature_set_return(
-                    s,
-                    loader_impl_type(class_registration.loader_impl, ret.as_ptr()),
-                );
-            };
-        } else {
-            let ret = CString::new("Null").expect("Failed to convert return type to C string");
+        unsafe {
+            signature_set_return(s, resolve_return_type(loader_impl, method.ret.as_ref()));
+        };
 
-            unsafe {
-                signature_set_return(
-                    s,
-                    loader_impl_type(class_registration.loader_impl, ret.as_ptr()),
-                );
-            };
-        }
         for (idx, param) in method.args.iter().enumerate() {
             let name = CString::new(param.name.clone())
                 .expect("Failed to convert function parameter name to C string");
-            let t = CString::new(param.ty.to_string())
-                .expect("Failed to convert function parameter type to C string");
 
-            unsafe {
-                signature_set(
-                    s,
-                    idx,
-                    name.as_ptr(),
-                    loader_impl_type(class_registration.loader_impl, t.as_ptr()),
-                )
-            };
+            unsafe { signature_set(s, idx, name.as_ptr(), resolve_type(loader_impl, param)) };
         }
         unsafe { class_register_method(class, m) };
     }
@@ -285,43 +285,30 @@ pub fn register_class(class_registration: ClassRegistration) {
         };
 
         let s = unsafe { method_signature(m) };
-        if let Some(ret) = &method.ret {
-            let ret = CString::new(ret.ty.to_string())
-                .expect("Failed to convert return type to C string");
 
-            unsafe {
-                signature_set_return(
-                    s,
-                    loader_impl_type(class_registration.loader_impl, ret.as_ptr()),
-                );
-            };
-        } else {
-            let ret = CString::new("Null").expect("Failed to convert return type to C string");
+        unsafe {
+            signature_set_return(s, resolve_return_type(loader_impl, method.ret.as_ref()));
+        };
 
-            unsafe {
-                signature_set_return(
-                    s,
-                    loader_impl_type(class_registration.loader_impl, ret.as_ptr()),
-                );
-            };
-        }
         for (idx, param) in method.args.iter().enumerate() {
             let name = CString::new(param.name.clone())
                 .expect("Failed to convert function parameter name to C string");
-            let t = CString::new(param.ty.to_string())
-                .expect("Failed to convert function parameter type to C string");
 
-            unsafe {
-                signature_set(
-                    s,
-                    idx,
-                    name.as_ptr(),
-                    loader_impl_type(class_registration.loader_impl, t.as_ptr()),
-                )
-            };
+            unsafe { signature_set(s, idx, name.as_ptr(), resolve_type(loader_impl, param)) };
         }
         unsafe { class_register_static_method(class, m) };
     }
+
+    class
+}
+
+/// Registers a class in the scope of the context by its name
+///
+/// # Safety
+/// `ctx` must be a valid MetaCall context and `class` must be a valid MetaCall class.
+pub unsafe fn register_existing_class(ctx: OpaqueType, class: OpaqueType) {
+    let sp = unsafe { context_scope(ctx) };
+
     unsafe {
         let v = value_create_class(class);
         if scope_define(sp, class_name(class), v) != 0 {

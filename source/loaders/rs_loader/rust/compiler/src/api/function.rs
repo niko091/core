@@ -18,6 +18,13 @@ pub struct FunctionInterface {
     destroy: extern "C" fn(OpaqueType, OpaqueType),
 }
 
+/// Implementation of a function, the function built by the wrapper of its crate and the loader
+/// where it is loaded
+struct FunctionImpl {
+    loader_impl: OpaqueType,
+    function: *mut class::Function,
+}
+
 #[no_mangle]
 extern "C" fn function_rs_interface_create(_func: OpaqueType, _func_impl: OpaqueType) -> c_int {
     0
@@ -31,12 +38,14 @@ extern "C" fn function_rs_interface_invoke(
     size: usize,
 ) -> OpaqueType {
     unsafe {
-        let args = std::slice::from_raw_parts(args_p, size).to_vec();
-        let nf = Box::from_raw(func_impl as *mut class::Function);
-        let res = nf.invoke(args).expect("Function return error");
+        let args = object::object_args(std::slice::from_raw_parts(args_p, size));
+        let function = &*(*(func_impl as *const FunctionImpl)).function;
+        let res = function.invoke(args);
 
-        std::mem::forget(nf);
-        res
+        match res {
+            Ok(res) => object::return_value(res),
+            Err(error) => error_throwable(&error),
+        }
     }
 }
 
@@ -56,11 +65,14 @@ extern "C" fn function_rs_interface_await(
 
 #[no_mangle]
 extern "C" fn function_rs_interface_destroy(_func: OpaqueType, func_impl: OpaqueType) {
-    if !rs_loader_destroyed() && !func_impl.is_null() {
-        unsafe {
-            let func_ptr = Box::from_raw(func_impl as *mut class::Function);
-            drop(func_ptr);
-        }
+    if func_impl.is_null() {
+        return;
+    }
+
+    let function_impl = unsafe { Box::from_raw(func_impl as *mut FunctionImpl) };
+
+    if !rs_loader_destroyed(function_impl.loader_impl) {
+        drop(unsafe { Box::from_raw(function_impl.function) });
     }
 }
 
@@ -80,31 +92,31 @@ pub struct FunctionCreate {
     pub name: String,
     pub args_count: usize,
     pub singleton: OpaqueType,
+    // Function built by the wrapper of the crate (class::Function)
     pub function_impl: OpaqueType,
+    pub loader_impl: OpaqueType,
 }
 pub struct FunctionInputSignature {
     pub name: String,
-    pub t: String,
+    pub t: OpaqueType,
 }
 pub struct FunctionRegistration {
     pub ctx: OpaqueType,
-    pub loader_impl: OpaqueType,
     pub function_create: FunctionCreate,
-    pub ret: Option<String>,
+    pub ret: OpaqueType,
     pub input: Vec<FunctionInputSignature>,
     pub template: Option<OpaqueType>,
 }
 
-/// Creates a MetaCall function and sets its signature from the Rust types
+/// Creates a MetaCall function and sets its signature from the types
 /// of its arguments and return value.
 ///
 /// # Safety
-/// `loader_impl` must be a valid MetaCall loader implementation and the
-/// implementation and singleton of `create` must be valid MetaCall pointers.
+/// The implementation and singleton of `create` and the types of the
+/// signature must be valid MetaCall pointers.
 pub unsafe fn create_function_with_signature(
-    loader_impl: OpaqueType,
     create: FunctionCreate,
-    ret: Option<String>,
+    ret: OpaqueType,
     input: &[FunctionInputSignature],
 ) -> OpaqueType {
     let FunctionCreate {
@@ -112,37 +124,39 @@ pub unsafe fn create_function_with_signature(
         args_count,
         function_impl,
         singleton,
+        loader_impl,
     } = create;
     let name = CString::new(name).expect("Failed to convert function name to C string");
-    let f = unsafe { function_create(name.as_ptr(), args_count, function_impl, singleton) };
+    let function_impl = Box::into_raw(Box::new(FunctionImpl {
+        loader_impl,
+        function: function_impl as *mut class::Function,
+    }));
+    let f = unsafe {
+        function_create(
+            name.as_ptr(),
+            args_count,
+            function_impl as OpaqueType,
+            singleton,
+        )
+    };
 
     if f.is_null() {
+        // The function interface is not called if the creation fails, so the implementation must be released here
+        drop(unsafe { Box::from_raw(function_impl) });
         return f;
     }
 
     let s = unsafe { function_signature(f) };
 
-    let ret = CString::new(ret.unwrap_or_else(|| "Null".to_string()))
-        .expect("Failed to convert return type to C string");
-
     unsafe {
-        signature_set_return(s, loader_impl_type(loader_impl, ret.as_ptr()));
+        signature_set_return(s, ret);
     };
 
     for (index, param) in input.iter().enumerate() {
         let name = CString::new(param.name.clone())
             .expect("Failed to convert function parameter name to C string");
-        let t = CString::new(param.t.clone())
-            .expect("Failed to convert function parameter type to C string");
 
-        unsafe {
-            signature_set(
-                s,
-                index,
-                name.as_ptr(),
-                loader_impl_type(loader_impl, t.as_ptr()),
-            )
-        };
+        unsafe { signature_set(s, index, name.as_ptr(), param.t) };
     }
 
     f
@@ -151,7 +165,6 @@ pub unsafe fn create_function_with_signature(
 pub fn register_function(function_registration: FunctionRegistration) {
     unsafe {
         let f = create_function_with_signature(
-            function_registration.loader_impl,
             function_registration.function_create,
             function_registration.ret,
             &function_registration.input,
