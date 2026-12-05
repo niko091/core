@@ -30,7 +30,7 @@
 
 static const loader_tag py_loader_tag = "py";
 
-static PyObject *py_loader_port_load_from_file_impl(PyObject *self, PyObject *args, void **handle)
+static PyObject *py_loader_port_load_from_file_impl(PyObject *self, PyObject *args, struct loader_handle_impl_type **handle)
 {
 	static const char format[] = "OO:metacall_load_from_file";
 	PyObject *tag, *paths, *result = NULL;
@@ -167,9 +167,9 @@ static PyObject *py_loader_port_load_from_file_impl(PyObject *self, PyObject *ar
 	{
 		if (handle != NULL)
 		{
-			loader_impl impl = loader_get_impl(py_loader_tag);
+			struct loader_impl_type *impl = loader_get_impl(py_loader_tag);
 
-			void *exports = metacall_handle_export(*handle);
+			struct value_type *exports = metacall_handle_export(*handle);
 
 			result = py_loader_impl_value_to_capi(impl, value_type_id(exports), exports);
 
@@ -209,11 +209,11 @@ static PyObject *py_loader_port_load_from_file(PyObject *self, PyObject *args)
 
 static PyObject *py_loader_port_load_from_file_export(PyObject *self, PyObject *args)
 {
-	void *handle = NULL;
+	struct loader_handle_impl_type *handle = NULL;
 	return py_loader_port_load_from_file_impl(self, args, &handle);
 }
 
-static PyObject *py_loader_port_load_from_package_impl(PyObject *self, PyObject *args, void **handle)
+static PyObject *py_loader_port_load_from_package_impl(PyObject *self, PyObject *args, struct loader_handle_impl_type **handle)
 {
 	static const char format[] = "OO:metacall_load_from_package";
 	PyObject *tag, *path, *result = NULL;
@@ -310,9 +310,9 @@ static PyObject *py_loader_port_load_from_package_impl(PyObject *self, PyObject 
 	{
 		if (handle != NULL)
 		{
-			loader_impl impl = loader_get_impl(py_loader_tag);
+			struct loader_impl_type *impl = loader_get_impl(py_loader_tag);
 
-			void *exports = metacall_handle_export(*handle);
+			struct value_type *exports = metacall_handle_export(*handle);
 
 			result = py_loader_impl_value_to_capi(impl, value_type_id(exports), exports);
 
@@ -344,7 +344,7 @@ static PyObject *py_loader_port_load_from_package(PyObject *self, PyObject *args
 
 static PyObject *py_loader_port_load_from_package_export(PyObject *self, PyObject *args)
 {
-	void *handle = NULL;
+	struct loader_handle_impl_type *handle = NULL;
 	return py_loader_port_load_from_package_impl(self, args, &handle);
 }
 
@@ -425,10 +425,10 @@ static PyObject *py_loader_port_load_from_package_ex(PyObject *self, PyObject *a
 	}
 
 	/* Convert the options PyObject (dict/map) into a metacall value */
-	loader_impl impl = loader_get_impl(py_loader_tag);
-	void *data = py_loader_impl_capi_to_value(impl, options, py_loader_impl_capi_to_value_type(impl, options));
+	struct loader_impl_type *impl = loader_get_impl(py_loader_tag);
+	struct value_type *data = py_loader_impl_capi_to_value(impl, options, py_loader_impl_capi_to_value_type(impl, options));
 
-	void *handle = NULL;
+	struct loader_handle_impl_type *handle = NULL;
 
 	py_loader_thread_release();
 
@@ -444,7 +444,7 @@ static PyObject *py_loader_port_load_from_package_ex(PyObject *self, PyObject *a
 		return Py_ReturnNone();
 	}
 
-	void *exports = metacall_handle_export(handle);
+	struct value_type *exports = metacall_handle_export(handle);
 
 	result = py_loader_impl_value_to_capi(impl, value_type_id(exports), exports);
 
@@ -557,10 +557,10 @@ static PyObject *py_loader_port_invoke(PyObject *self, PyObject *var_args)
 	PyObject *name, *result = NULL;
 	char *name_str;
 	Py_ssize_t name_length = 0;
-	void **value_args = NULL;
+	struct value_type **value_args = NULL;
 	size_t args_size = 0, args_count;
 	Py_ssize_t var_args_size;
-	loader_impl impl;
+	struct loader_impl_type *impl;
 
 	(void)self;
 
@@ -602,7 +602,7 @@ static PyObject *py_loader_port_invoke(PyObject *self, PyObject *var_args)
 	/* Allocate arguments */
 	if (args_size != 0)
 	{
-		value_args = (void **)malloc(args_size * sizeof(void *));
+		value_args = (struct value_type **)malloc(args_size * sizeof(struct value_type *));
 
 		if (value_args == NULL)
 		{
@@ -621,7 +621,7 @@ static PyObject *py_loader_port_invoke(PyObject *self, PyObject *var_args)
 
 	/* Execute the invocation */
 	{
-		void *ret;
+		struct value_type *ret;
 
 		py_loader_thread_release();
 
@@ -673,17 +673,78 @@ clear:
 	return result;
 }
 
-// TODO
-#if 0
+static struct value_type *py_loader_port_await_settle(struct value_type *result, void *data, int rejected)
+{
+	struct loader_impl_type *impl = loader_get_impl(py_loader_tag);
+	struct loader_impl_py_type *py_impl = loader_impl_get(impl);
+	PyObject *loop_future = (PyObject *)data;
+	PyObject *loop, *future, *py_result;
+
+	py_loader_thread_acquire();
+
+	loop = PyTuple_GetItem(loop_future, 0);
+	future = PyTuple_GetItem(loop_future, 1);
+
+	py_result = py_loader_impl_value_to_capi(impl, value_type_id(result), result);
+
+	if (py_result == NULL)
+	{
+		PyErr_Clear();
+		py_result = Py_ReturnNone();
+	}
+
+	/* The future belongs to the caller loop, so it is settled with call_soon_threadsafe from any thread */
+	if (rejected == 0)
+	{
+		py_loader_impl_future_resolve(py_impl, loop, future, py_result);
+	}
+	else
+	{
+		/* set_exception requires an exception instance, so wrap the rejected value */
+		PyObject *exception = PyExceptionInstance_Check(py_result) ? py_result : PyObject_CallFunctionObjArgs(PyExc_RuntimeErrorPtr(), py_result, NULL);
+
+		if (exception == NULL)
+		{
+			PyErr_Print();
+		}
+		else
+		{
+			py_loader_impl_future_reject(py_impl, loop, future, exception);
+
+			if (exception != py_result)
+			{
+				Py_DecRef(exception);
+			}
+		}
+	}
+
+	Py_DecRef(py_result);
+	Py_DecRef(loop_future);
+
+	py_loader_thread_release();
+
+	return NULL;
+}
+
+static struct value_type *py_loader_port_await_resolve(struct value_type *result, void *data)
+{
+	return py_loader_port_await_settle(result, data, 0);
+}
+
+static struct value_type *py_loader_port_await_reject(struct value_type *result, void *data)
+{
+	return py_loader_port_await_settle(result, data, 1);
+}
+
 static PyObject *py_loader_port_await(PyObject *self, PyObject *var_args)
 {
 	PyObject *name, *result = NULL;
 	char *name_str;
 	Py_ssize_t name_length = 0;
-	void **value_args = NULL;
+	struct value_type **value_args = NULL;
 	size_t args_size = 0, args_count;
 	Py_ssize_t var_args_size;
-	loader_impl impl;
+	struct loader_impl_type *impl;
 
 	(void)self;
 
@@ -694,24 +755,24 @@ static PyObject *py_loader_port_await(PyObject *self, PyObject *var_args)
 
 	if (var_args_size == 0)
 	{
-		PyErr_SetString(PyExc_TypeErrorPtr(), "Invalid number of arguments, use it like: metacall('function_name', 'asd', 123, [7, 4]);");
+		PyErr_SetString(PyExc_TypeErrorPtr(), "Invalid number of arguments, use it like: metacall_await('function_name', 'asd', 123, [7, 4]);");
 		return Py_ReturnNone();
 	}
 
 	name = PyTuple_GetItem(var_args, 0);
 
-	#if PY_MAJOR_VERSION == 2
+#if PY_MAJOR_VERSION == 2
 	{
 		if (!(PyString_Check(name) && PyString_AsStringAndSize(name, &name_str, &name_length) != -1))
 		{
 			name_str = NULL;
 		}
 	}
-	#elif PY_MAJOR_VERSION == 3
+#elif PY_MAJOR_VERSION == 3
 	{
 		name_str = PyUnicode_Check(name) ? (char *)PyUnicode_AsUTF8AndSize(name, &name_length) : NULL;
 	}
-	#endif
+#endif
 
 	if (name_str == NULL)
 	{
@@ -725,7 +786,7 @@ static PyObject *py_loader_port_await(PyObject *self, PyObject *var_args)
 	/* Allocate arguments */
 	if (args_size != 0)
 	{
-		value_args = (void **)malloc(args_size * sizeof(void *));
+		value_args = (struct value_type **)malloc(args_size * sizeof(struct value_type *));
 
 		if (value_args == NULL)
 		{
@@ -744,62 +805,83 @@ static PyObject *py_loader_port_await(PyObject *self, PyObject *var_args)
 
 	/* Execute the await */
 	{
-		void *ret;
+		struct loader_impl_py_type *py_impl = loader_impl_get(impl);
+		PyObject *loop, *loop_future;
+		struct value_type *ret;
+
+		/* The future is created in the caller loop so it can be awaited from there, it raises if there is no running loop */
+		loop = py_loader_impl_get_running_loop(py_impl);
+
+		if (loop == NULL)
+		{
+			goto clear;
+		}
+
+		result = py_loader_impl_future_create(py_impl, loop);
+
+		if (result == NULL)
+		{
+			Py_DecRef(loop);
+			goto clear;
+		}
+
+		/* This tuple is owned by the callbacks, they release it once the future is settled */
+		loop_future = PyTuple_Pack(2, loop, result);
+		Py_DecRef(loop);
+
+		if (loop_future == NULL)
+		{
+			Py_DecRef(result);
+			result = NULL;
+			goto clear;
+		}
 
 		py_loader_thread_release();
 
-		/* TODO: */
-		/*
-		if (value_args != NULL)
-		{
-			ret = metacallv_s(name_str, value_args, args_size);
-		}
-		else
-		{
-			ret = metacallv_s(name_str, metacall_null_args, 0);
-		}
-		*/
+		ret = metacall_await_s(name_str, value_args != NULL ? value_args : metacall_null_args, args_size, &py_loader_port_await_resolve, &py_loader_port_await_reject, loop_future);
 
 		py_loader_thread_acquire();
 
 		if (ret == NULL)
 		{
-			result = Py_ReturnNone();
+			/* The callbacks will not be called, release the tuple and the future */
+			Py_DecRef(loop_future);
+			Py_DecRef(result);
+			result = NULL;
+			PyErr_Format(PyExc_RuntimeErrorPtr(), "Failed to await the function '%s'", name_str);
 			goto clear;
 		}
 
-		result = py_loader_impl_value_to_capi(impl, value_type_id(ret), ret);
-
+		/* The future is settled through the callbacks, so the returned value is not needed */
+		py_loader_thread_release();
 		value_type_destroy(ret);
-
-		if (result == NULL)
-		{
-			result = Py_ReturnNone();
-			goto clear;
-		}
+		py_loader_thread_acquire();
 	}
 
 clear:
 	if (value_args != NULL)
 	{
+		py_loader_thread_release();
+
 		for (args_count = 0; args_count < args_size; ++args_count)
 		{
 			value_type_destroy(value_args[args_count]);
 		}
+
+		py_loader_thread_acquire();
 
 		free(value_args);
 	}
 
 	return result;
 }
-#endif
 
 static PyObject *py_loader_port_inspect(PyObject *self, PyObject *args)
 {
 	PyObject *result = NULL;
 	size_t size = 0;
 	char *result_str = NULL, *inspect_str = NULL;
-	struct metacall_allocator_std_type std_ctx = { &malloc, &realloc, &free };
+	metacall_allocator_std_t std_ctx = { &malloc, &realloc, &free };
 
 	/* Create the allocator */
 	void *allocator = metacall_allocator_create(METACALL_ALLOCATOR_STD, (void *)&std_ctx);
@@ -879,7 +961,7 @@ static const char py_loader_capsule_reference_id[] = "__metacall_capsule_referen
 
 static void py_loader_port_value_reference_destroy(PyObject *capsule)
 {
-	void *v = PyCapsule_GetPointer(capsule, py_loader_capsule_reference_id);
+	struct value_type *v = PyCapsule_GetPointer(capsule, py_loader_capsule_reference_id);
 
 	metacall_value_destroy(v);
 }
@@ -888,8 +970,8 @@ static PyObject *py_loader_port_value_reference(PyObject *self, PyObject *args)
 {
 	static const char format[] = "O:metacall_value_reference";
 	PyObject *obj;
-	loader_impl impl;
-	void *v;
+	struct loader_impl_type *impl;
+	struct value_type *v;
 	PyObject *capsule;
 
 	(void)self;
@@ -932,8 +1014,8 @@ static PyObject *py_loader_port_value_dereference(PyObject *self, PyObject *args
 	static const char format[] = "O:metacall_value_dereference";
 	PyObject *capsule;
 	const char *name = NULL;
-	void *v;
-	loader_impl impl;
+	struct value_type *v;
+	struct loader_impl_type *impl;
 	PyObject *result;
 
 	(void)self;
@@ -985,7 +1067,7 @@ static PyObject *py_loader_port_value_dereference(PyObject *self, PyObject *args
 
 static PyObject *py_loader_port_atexit(PyObject *self, PyObject *args)
 {
-	loader_impl impl = loader_get_impl(py_loader_tag);
+	struct loader_impl_type *impl = loader_get_impl(py_loader_tag);
 
 	(void)self;
 	(void)args;
@@ -1001,9 +1083,9 @@ static PyObject *py_loader_port_atexit(PyObject *self, PyObject *args)
 
 static PyObject *py_loader_port_asyncio_initialize(PyObject *self, PyObject *args)
 {
-	loader_impl impl = loader_get_impl(py_loader_tag);
+	struct loader_impl_type *impl = loader_get_impl(py_loader_tag);
 	const int host = loader_impl_get_option_host(impl);
-	loader_impl_py py_impl = loader_impl_get(impl);
+	struct loader_impl_py_type *py_impl = loader_impl_get(impl);
 
 	(void)self;
 	(void)args;
@@ -1036,6 +1118,8 @@ static PyMethodDef metacall_methods[] = {
 		"Get information about all loaded objects." },
 	{ "metacall", py_loader_port_invoke, METH_VARARGS,
 		"Call a function anonymously." },
+	{ "metacall_await", py_loader_port_await, METH_VARARGS,
+		"Call an async function anonymously, returns an asyncio future." },
 	{ "metacall_value_create_ptr", py_loader_port_value_create_ptr, METH_VARARGS,
 		"Create a new value of type Pointer." },
 	{ "metacall_value_reference", py_loader_port_value_reference, METH_VARARGS,
