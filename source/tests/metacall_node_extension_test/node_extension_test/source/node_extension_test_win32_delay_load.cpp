@@ -27,9 +27,43 @@
 #include <windows.h>
 
 #include <delayimp.h>
+#include <stdio.h>
 #include <string.h>
 
 static const char node_library_name[] = NODEJS_LIBRARY_NAME;
+
+static void log_lookup(const char *stage, HMODULE module, const DelayLoadInfo *info)
+{
+	DWORD saved = GetLastError();
+	char path[MAX_PATH + 1] = {};
+	if (!module || !GetModuleFileNameA(module, path, MAX_PATH))
+	{
+		path[0] = '?';
+	}
+	fprintf(stderr, "[node-delay] %s dll=%s target=%s handle=%p", stage, info->szDll, path, (void *)module);
+	if (info->dlp.fImportByName)
+	{
+		fprintf(stderr, " symbol=%s", info->dlp.szProcName);
+	}
+	else
+	{
+		fprintf(stderr, " ordinal=%lu", (unsigned long)info->dlp.dwOrdinal);
+	}
+	fprintf(stderr, " error=%lu\n", (unsigned long)info->dwLastError);
+	fflush(stderr);
+	SetLastError(saved);
+}
+
+static FARPROC WINAPI lookup_failure(unsigned int event, DelayLoadInfo *info)
+{
+	if (event == dliFailGetProc)
+	{
+		log_lookup("failure", info->hmodCur, info);
+	}
+	return NULL;
+}
+
+decltype(__pfnDliFailureHook2) __pfnDliFailureHook2 = lookup_failure;
 
 static FARPROC WINAPI load_exe_hook(unsigned int event, DelayLoadInfo *info)
 {
@@ -46,6 +80,7 @@ static FARPROC WINAPI load_exe_hook(unsigned int event, DelayLoadInfo *info)
 	}
 
 	m = GetModuleHandle(NULL);
+	log_lookup("preload", m, info);
 	return (FARPROC)m;
 }
 
